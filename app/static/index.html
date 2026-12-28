@@ -1,0 +1,404 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI-администратор звонков — демо</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 720px; margin: 24px auto; padding: 0 12px; color: #222; }
+  h1 { font-size: 20px; }
+  .toolbar { display: flex; gap: 8px; align-items: center; margin: 8px 0; flex-wrap: wrap; }
+  .meta { font-size: 12px; color: #666; }
+  #chat { border: 1px solid #ccc; border-radius: 8px; padding: 12px; min-height: 280px; max-height: 55vh; overflow-y: auto; background: #fafafa; }
+  .msg { margin: 6px 0; padding: 8px 10px; border-radius: 8px; max-width: 85%; white-space: pre-wrap; word-wrap: break-word; }
+  .bot { background: #e8f0e8; }
+  .client { background: #e8eef8; margin-left: auto; }
+  .error { background: #fdecea; color: #b3261e; }
+  .warn { background: #fff4e5; color: #8a5300; }
+  .msg.diag { background: #f1f3f5; color: #444; font-size: 12px; }
+  form.row { display: flex; gap: 8px; margin-top: 10px; }
+  input[type=text] { flex: 1; padding: 8px; border: 1px solid #ccc; border-radius: 6px; }
+  button { padding: 8px 14px; cursor: pointer; border: 1px solid #999; border-radius: 6px; background: #fff; }
+  button:disabled { opacity: 0.5; cursor: default; }
+  #micBtn.recording { background: #b3261e; color: #fff; border-color: #b3261e; }
+  audio { margin-top: 6px; width: 100%; max-width: 420px; }
+  #cardBox { margin-top: 12px; }
+  #card { border: 1px solid #2a7d4f; border-radius: 8px; padding: 10px 12px; background: #f0fff4; }
+  #card h2 { font-size: 15px; margin: 0 0 6px; }
+  #card table { border-collapse: collapse; font-size: 14px; }
+  #card td { padding: 2px 12px 2px 0; vertical-align: top; }
+</style>
+</head>
+<body>
+<h1>AI-администратор входящих звонков — демо</h1>
+
+<div class="toolbar">
+  <button id="newSession" type="button">Новая сессия</button>
+  <span class="meta" id="sessionInfo"></span>
+</div>
+
+<div id="chat"></div>
+
+<form class="row" id="textForm">
+  <input type="text" id="textInput" placeholder="Сообщение..." autocomplete="off">
+  <button type="submit" id="sendBtn">Отправить</button>
+</form>
+
+<div class="toolbar">
+  <button id="micBtn" type="button">🎤 Говорить</button>
+  <span class="meta" id="micStatus"></span>
+</div>
+<div class="toolbar">
+  <span class="meta">или загрузить файл:</span>
+  <input type="file" id="audioInput" accept="audio/*">
+  <button id="audioBtn" type="button">Отправить файл</button>
+  <label class="meta"><input type="checkbox" id="speakChk" checked> Озвучивать ответы</label>
+</div>
+
+<div id="cardBox" hidden><div id="card"></div></div>
+
+<script>
+const chat = document.getElementById('chat');
+const textInput = document.getElementById('textInput');
+const textForm = document.getElementById('textForm');
+const sendBtn = document.getElementById('sendBtn');
+const audioInput = document.getElementById('audioInput');
+const audioBtn = document.getElementById('audioBtn');
+const newBtn = document.getElementById('newSession');
+const sessionInfo = document.getElementById('sessionInfo');
+const micBtn = document.getElementById('micBtn');
+const micStatus = document.getElementById('micStatus');
+const speakChk = document.getElementById('speakChk');
+
+let sessionId = null;
+let busy = false;
+
+// Состояние записи с микрофона
+let mediaRecorder = null;
+let recordChunks = [];
+let recording = false;
+// Филлер «Секунду...»: играет голосом, пока сервер распознаёт речь
+let fillerAudio = null;
+let fillerCancelled = false;
+let fillerTimer = null;
+// Сценарный режим (DEMO_MODE=scripted): сервер отвечает по сценарию, аудио игнорируется
+let scriptedMode = false;
+
+// Повтор филлера каждые 3 секунды, пока ждём ответ (страховка: первый запрос
+// после рестарта и длинные фразы могут длиться дольше 3 секунд)
+function startFillerRepeat() {
+  stopFillerRepeat();
+  fillerTimer = setInterval(() => {
+    if (fillerCancelled) { stopFillerRepeat(); return; }
+    if (fillerAudio) {
+      try {
+        fillerAudio.currentTime = 0;
+        fillerAudio.play().catch(() => {});
+      } catch (e) { /* аудио ещё грузится — повторим на следующем тике */ }
+    }
+  }, 3000);
+}
+
+function stopFillerRepeat() {
+  if (fillerTimer) { clearInterval(fillerTimer); fillerTimer = null; }
+}
+
+const BASE_RU = { concrete: 'бетон', profiled: 'профлист', wood: 'дерево' };
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, c =>
+    ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+function addMsg(kind, text) {
+  const div = document.createElement('div');
+  div.className = 'msg ' + kind;
+  div.textContent = text;
+  chat.appendChild(div);
+  chat.scrollTop = chat.scrollHeight;
+  return div;
+}
+
+function setBusy(v) {
+  busy = v;
+  textInput.disabled = v;
+  sendBtn.disabled = v;
+  audioBtn.disabled = v;
+  newBtn.disabled = v;
+  if (!recording) micBtn.disabled = v;
+}
+
+// Озвучивание ответа бота: сначала server TTS (audio_url), иначе speechSynthesis
+function speak(text, audioUrl) {
+  if (!speakChk.checked || !text) return;
+  if (audioUrl) {
+    const a = new Audio(audioUrl);
+    a.play().catch(() => speakWithSynth(text));
+    return;
+  }
+  speakWithSynth(text);
+}
+
+function speakWithSynth(text) {
+  if (!('speechSynthesis' in window)) return;
+  window.speechSynthesis.cancel();
+  const u = new SpeechSynthesisUtterance(text);
+  u.lang = 'ru-RU';
+  const ru = window.speechSynthesis.getVoices().find(v => v.lang && v.lang.startsWith('ru'));
+  if (ru) u.voice = ru;
+  window.speechSynthesis.speak(u);
+}
+
+function renderCard(card) {
+  const box = document.getElementById('cardBox');
+  const el = document.getElementById('card');
+  if (!card) { box.hidden = true; return; }
+  const rows = [
+    ['Статус', card.status],
+    ['Площадь', card.area_m2 != null ? card.area_m2 + ' м²' : '—'],
+    ['Основание', BASE_RU[card.base_type] || '—'],
+    ['Эксплуатируемая', card.exploitable == null ? '—' : (card.exploitable ? 'да' : 'нет')],
+    ['Имя', card.name || '—'],
+    ['Телефон', card.phone || '—'],
+    ['Не собрано', (card.missing && card.missing.length) ? card.missing.join(', ') : '—'],
+    ['Попытка инъекции', card.injection_attempt ? 'да' : 'нет'],
+  ];
+  el.innerHTML = '<h2>Карточка лида</h2><table>' +
+    rows.map(r => '<tr><td>' + escapeHtml(r[0]) + '</td><td>' + escapeHtml(r[1]) + '</td></tr>').join('') +
+    '</table>';
+  box.hidden = false;
+}
+
+async function newSession() {
+  setBusy(true);
+  try {
+    const r = await fetch('/api/session', { method: 'POST' });
+    const data = await r.json();
+    sessionId = data.session_id;
+    sessionInfo.textContent = 'сессия: ' + sessionId;
+    chat.innerHTML = '';
+    renderCard(null);
+    addMsg('bot', data.greeting);
+  } catch (e) {
+    addMsg('error', 'Ошибка соединения: ' + e);
+  } finally { setBusy(false); }
+}
+
+textForm.addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const text = textInput.value.trim();
+  if (!text || busy) return;
+  textInput.value = '';
+  addMsg('client', text);
+  setBusy(true);
+  try {
+    const r = await fetch('/api/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ session_id: sessionId, text }),
+    });
+    const data = await r.json();
+    if (data.error || data.detail) { addMsg('error', data.error || data.detail); return; }
+    addMsg('bot', data.reply);
+    speak(data.reply, null);
+    renderCard(data.card);
+  } catch (e) {
+    addMsg('error', 'Ошибка соединения: ' + e);
+  } finally { setBusy(false); }
+});
+
+// Отправка аудио на /api/audio (из файла или с микрофона) и показ результата
+async function sendAudioBlob(blob, filename) {
+  const fd = new FormData();
+  fd.append('session_id', sessionId);
+  // поле 'file' + имя с реальным расширением: main.py определяет формат по суффиксу
+  fd.append('file', blob, filename);
+  const r = await fetch('/api/audio', { method: 'POST', body: fd });
+  const data = await r.json();
+  // ответ пришёл — филлер и его повторы больше не нужны
+  fillerCancelled = true;
+  stopFillerRepeat();
+  if (fillerAudio) { fillerAudio.pause(); fillerAudio = null; }
+  if (data.error) { addMsg('error', data.error); return; }
+  addMsg('client', '[аудио] ' + data.text);
+  addMsg('bot', data.reply);
+  speak(data.reply, data.audio_url || null);
+  renderCard(data.card);
+}
+
+audioBtn.addEventListener('click', async () => {
+  const file = audioInput.files[0];
+  if (!file || busy) return;
+  setBusy(true);
+  try {
+    await sendAudioBlob(file, file.name || 'upload.wav');
+  } catch (e) {
+    addMsg('error', 'Ошибка соединения: ' + e);
+  } finally { setBusy(false); }
+});
+
+// --- Запись с микрофона (MediaRecorder) ---
+
+function pickMimeType() {
+  const candidates = [
+    'audio/webm;codecs=opus',
+    'audio/webm',
+    'audio/ogg;codecs=opus',
+    'audio/mp4',
+  ];
+  return candidates.find(t => window.MediaRecorder && MediaRecorder.isTypeSupported(t)) || '';
+}
+
+// Служебная карточка записи: размер, MIME и воспроизведение того, что реально записал браузер
+function showRecordingDiagnostics(blob) {
+  const kb = (blob.size / 1024).toFixed(1);
+  const div = document.createElement('div');
+  div.className = 'msg diag';
+  div.innerHTML = '🎛 Запись: <b>' + kb + ' КБ</b>, MIME: <b>' + escapeHtml(blob.type || 'не указан') + '</b>';
+  const cap = document.createElement('div');
+  cap.textContent = '▶ Прослушать запись:';
+  const audio = document.createElement('audio');
+  audio.controls = true;
+  audio.src = URL.createObjectURL(blob);
+  div.appendChild(cap);
+  div.appendChild(audio);
+  chat.appendChild(div);
+  chat.scrollTop = chat.scrollHeight;
+}
+
+function stopRecording() {
+  if (mediaRecorder && mediaRecorder.state !== 'inactive') mediaRecorder.stop();
+}
+
+micBtn.addEventListener('click', async () => {
+  if (recording) { stopRecording(); return; }
+  if (busy) return;
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    addMsg('error', 'Браузер не поддерживает запись с микрофона. Загрузите файл.');
+    return;
+  }
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch (e) {
+    const reason = e && e.name === 'NotAllowedError'
+      ? 'доступ к микрофону запрещён — разрешите его в настройках браузера'
+      : 'микрофон недоступен: ' + (e && e.message ? e.message : e);
+    addMsg('error', 'Не удалось начать запись: ' + reason + '. Можно загрузить файл.');
+    return;
+  }
+
+  // Диагностика трека: выключенный или muted трек = на выходе тишина
+  const tracks = stream.getAudioTracks();
+  if (!tracks.length) {
+    stream.getTracks().forEach(t => t.stop());
+    addMsg('error', 'Микрофон не отдал ни одного аудиопотока. Проверьте устройство записи и разрешения браузера.');
+    return;
+  }
+  const track = tracks[0];
+  if (!track.enabled) {
+    addMsg('warn', '⚠ Аудиодорожка микрофона выключена (enabled=false) — запись пойдёт тишиной. Включите микрофон в параметрах звука.');
+  }
+  if (track.muted) {
+    addMsg('warn', '⚠ Микрофон сейчас muted — система, вероятно, пишет тишину. Проверьте микшер громкости и приложение-источник.');
+  }
+  track.addEventListener('mute', () => {
+    if (recording) micStatus.textContent = '⚠ Микрофон muted — запись пойдёт тишиной';
+  });
+  track.addEventListener('unmute', () => {
+    if (recording) micStatus.textContent = 'Идёт запись… нажмите «Стоп»';
+  });
+
+  const mimeType = pickMimeType();
+  recordChunks = [];
+  try {
+    mediaRecorder = mimeType
+      ? new MediaRecorder(stream, { mimeType })
+      : new MediaRecorder(stream);
+  } catch (e) {
+    stream.getTracks().forEach(t => t.stop());
+    addMsg('error', 'Браузер не может записать аудио: ' + e);
+    return;
+  }
+
+  // Пустые чанки (size === 0) отбрасываем; timeslice 250 мс — данные приходят порциями
+  mediaRecorder.ondataavailable = (ev) => {
+    if (ev.data && ev.data.size > 0) recordChunks.push(ev.data);
+  };
+  mediaRecorder.onerror = (ev) => {
+    const name = ev && ev.error ? ev.error.name : '?';
+    addMsg('error', 'Ошибка MediaRecorder: ' + name + '. Попробуйте ещё раз или загрузите файл.');
+  };
+
+  mediaRecorder.onstop = () => {
+    recording = false;
+    micBtn.textContent = '🎤 Говорить';
+    micBtn.classList.remove('recording');
+    micStatus.textContent = '';
+    stream.getTracks().forEach(t => t.stop());
+
+    const finish = async () => {
+      const blob = new Blob(recordChunks.filter(c => c && c.size > 0), { type: mimeType || 'audio/webm' });
+      recordChunks = [];
+      showRecordingDiagnostics(blob);
+      // В scripted-режиме содержимое записи не важно — отправляем как есть
+      if (blob.size === 0 && !scriptedMode) {
+        addMsg('error', 'Запись пустая (0 байт) — MediaRecorder не отдал ни одного чанка. Попробуйте ещё раз или загрузите файл.');
+        return;
+      }
+      if (blob.size < 2048 && !scriptedMode) {
+        addMsg('error', 'Запись меньше 2 КБ (' + blob.size + ' байт) — вероятно, микрофон писал тишину. Прослушайте запись выше и проверьте микрофон.');
+        return;
+      }
+      const ext = (mimeType.split(';')[0].split('/')[1] || 'webm').replace('x-.', '');
+      // сразу показываем отклик в чате и озвучиваем филлер, не дожидаясь сервера
+      // (в scripted-режиме ответ мгновенный — филлер не нужен)
+      if (!scriptedMode) {
+        addMsg('bot', 'Секунду, анализирую…');
+        fillerCancelled = false;
+        fetch('/api/filler')
+          .then(r => r.json())
+          .then(d => {
+            if (fillerCancelled || !d || !d.audio_url) return;
+            fillerAudio = new Audio(d.audio_url);
+            fillerAudio.play().catch(() => {});
+          })
+          .catch(() => {});
+        startFillerRepeat();
+      }
+      setBusy(true);
+      micStatus.textContent = 'Распознаю…';
+      try {
+        await sendAudioBlob(blob, 'record.' + ext);
+      } catch (e) {
+        addMsg('error', 'Ошибка соединения: ' + e);
+      } finally {
+        micStatus.textContent = '';
+        setBusy(false);
+      }
+    };
+
+    // Финальный чанк браузер обычно отдаёт до onstop; если ещё не пришёл — короткая пауза
+    if (recordChunks.length > 0) finish();
+    else setTimeout(finish, 300);
+  };
+
+  mediaRecorder.start(250);
+  recording = true;
+  micBtn.textContent = '⏹ Стоп';
+  micBtn.classList.add('recording');
+  micStatus.textContent = 'Идёт запись… нажмите «Стоп»';
+});
+
+newBtn.addEventListener('click', newSession);
+// Голоса speechSynthesis подгружаются асинхронно — прогреваем список
+if ('speechSynthesis' in window) window.speechSynthesis.getVoices();
+// Сценарный режим определяем по /health (до первого взаимодействия)
+fetch('/health')
+  .then(r => r.json())
+  .then(d => { scriptedMode = d.demo_mode === 'scripted'; })
+  .catch(() => {});
+newSession();
+</script>
+</body>
+</html>

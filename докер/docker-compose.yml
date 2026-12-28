@@ -1,0 +1,29 @@
+# Имя проекта задано явно: папка «докер» кириллическая, docker compose
+# выводит имя проекта из имени каталога и с кириллицей спотыкается.
+name: ai-call-admin
+
+services:
+  ai-call-admin:
+    # Контекст сборки — корень проекта: там лежат requirements.txt и app/
+    build:
+      context: ..
+      dockerfile: докер/Dockerfile
+    container_name: ai-call-admin
+    ports:
+      - "8010:8010"
+    env_file:
+      - ../.env # Optional: если файла нет, работают дефолты из app/config.py
+    volumes:
+      - ../out:/data # leads.jsonl, leads.csv, загруженные аудио
+      - whisper-cache:/models/hf # кэш модели faster-whisper (не перекачивать при перезапуске)
+    environment:
+      # Пути внутри контейнера
+      DATA_DIR: /data
+      HF_HOME: /models/hf
+      LLM_PROVIDER: ${LLM_PROVIDER:-stub}
+      COMPANY_NAME: ${COMPANY_NAME:-Кровля-Опт}
+      WHISPER_MODEL: ${WHISPER_MODEL:-base}
+    restart: unless-stopped
+
+volumes:
+  whisper-cache:

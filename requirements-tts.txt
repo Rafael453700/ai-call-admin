@@ -1,0 +1,8 @@
+# Опционально: локальный TTS (Silero). Отдельный файл из-за размера torch.
+# Установка (CPU-сборка, без CUDA):
+#   pip install -r requirements-tts.txt
+# Индекс ниже даёт CPU-колёса torch; из обычного PyPI тянется CUDA-версия (~2.5 ГБ).
+# ВАЖНО: torch 2.16+ удалил загрузку TorchScript (jit.load) — модели Silero v3
+# в формате torch.package перестают грузиться. Проверено на 2.9.1.
+--index-url https://download.pytorch.org/whl/cpu
+torch==2.9.1

@@ -1,0 +1,24 @@
+# Основные зависимости (runtime). Версии проверены на Python 3.14 / WSL2.
+fastapi==0.168.1
+starlette==1.10.0
+pydantic==2.14.4
+uvicorn[standard]==0.58.0
+python-multipart==0.0.36
+python-dotenv==1.2.4
+requests==2.34.2
+
+# STT: распознавание речи (локально, CPU)
+faster-whisper==1.2.1
+ctranslate2==4.9.3
+onnxruntime==1.32.0
+tokenizers==0.23.3
+huggingface-hub>=0.34,<2.0
+numpy==2.5.5
+# ВАЖНО: av 19.x ломает faster-whisper.decode_audio (av.open без metadata_errors).
+# При обновлении faster-whisper проверять совместимость и обновлять этот пин.
+av==18.1.1
+tqdm==4.70.2
+
+# TTS: локальный Silero требует torch — см. requirements-tts.txt (ставится отдельно).
+# Сетевой fallback edge-tts: pip install edge-tts==7.4.2 (нужен интернет).
+# Telegram не используется: карточки пишутся в out/leads.jsonl и out/leads.csv.
